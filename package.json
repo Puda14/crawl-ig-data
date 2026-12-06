@@ -1,0 +1,42 @@
+{
+  "name": "crawl-ig-data",
+  "version": "0.0.1",
+  "private": true,
+  "packageManager": "pnpm@10.15.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1",
+    "lint": "eslint .",
+    "test": "node --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/*.test.ts",
+    "release:win": "node desktop/build-windows.mjs"
+  },
+  "dependencies": {
+    "@radix-ui/react-slot": "1.2.4",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "fflate": "0.8.2",
+    "lucide-react": "0.577.0",
+    "next": "16.4.5",
+    "playwright": "1.65.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwind-merge": "3.5.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.3.5",
+    "@types/node": "24.19.2",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "eslint": "9.39.5",
+    "eslint-config-next": "16.4.0",
+    "javascript-obfuscator": "5.11.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3"
+  }
+}
