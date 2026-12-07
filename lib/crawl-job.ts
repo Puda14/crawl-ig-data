@@ -261,6 +261,10 @@ async function runJob(job: CrawlJob, selection: CrawlSelection, signal: AbortSig
         discovering: () => setStatus("discovering", job.discovered
           ? `Đã tìm thấy ${job.discovered} Reel. Đang cuộn để tìm thêm.`
           : "Đang tìm Reel trong tab Được gắn thẻ."),
+        seeking: (current, target, mode) => {
+          const kind = mode === "reel" ? "Reel" : "ô Tagged";
+          setStatus("discovering", `Đang tìm từ ${kind} #${target.toLocaleString("vi-VN")}. Đã quét ${current.toLocaleString("vi-VN")} ${kind}.`);
+        },
         found: (count) => {
           job.discovered = count;
           setStatus("collecting", dateScan

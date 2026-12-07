@@ -8,7 +8,7 @@ import {
   type InstagramRecord,
   type MediaLink,
 } from "./instagram-data.ts";
-import type { CrawlDateRange, CrawlSelection } from "./crawl-selection.ts";
+import type { CrawlDateRange, CrawlOffset, CrawlSelection } from "./crawl-selection.ts";
 import { postingDay } from "./posting-date.ts";
 import type { TaggedLocation } from "./tagged-location.ts";
 
@@ -27,6 +27,7 @@ type Callbacks = {
   signal: AbortSignal;
   discovering: () => void;
   found: (count: number) => void;
+  seeking?: (current: number, target: number, mode: CrawlOffset["mode"]) => void;
   dateChecked?: (known: boolean) => void;
   record: (record: InstagramRecord) => void;
 };
@@ -127,28 +128,61 @@ async function dismissConsent(page: Page) {
   if (await decline.isVisible()) await decline.click({ timeout: 2_000 }).catch(() => {});
 }
 
-async function taggedCards(page: Page) {
-  return page.locator(GRID_LINKS).evaluateAll((links, badge) =>
-    links.filter((link) => link.getClientRects().length > 0).map((link) => {
-      const labels = [link.getAttribute("aria-label"), ...Array.from(
-        link.querySelectorAll("svg[aria-label], svg title, [role='img'][aria-label]"),
-        (icon) => icon.getAttribute("aria-label") ?? icon.textContent,
-      )];
-      return { href: link.getAttribute("href") ?? "", hasReelBadge: labels.some((label) => badge.test(label?.trim() ?? "")) };
-    }),
-    REEL_BADGE,
-  );
+async function taggedGridReader(page: Page) {
+  return page.evaluateHandle(({ selector, badge }) => {
+    const checked = new WeakMap<Element, string>();
+    const observer = new MutationObserver((changes) => {
+      for (const { target } of changes) {
+        const element = target instanceof Element ? target : target.parentElement;
+        const link = element?.closest("a");
+        if (link) checked.delete(link);
+      }
+    });
+    observer.observe(document.querySelector("main") ?? document.documentElement, {
+      subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ["href", "aria-label", "role", "hidden"],
+    });
+
+    return {
+      read() {
+        const links = document.querySelectorAll(selector);
+        const cards = [];
+        for (const link of links) {
+          const href = link.getAttribute("href") ?? "";
+          if (checked.get(link) === href || !link.getClientRects().length) continue;
+          checked.set(link, href);
+          const labels = [link.getAttribute("aria-label"), ...Array.from(
+            link.querySelectorAll("svg[aria-label], svg title, [role='img'][aria-label]"),
+            (icon) => icon.getAttribute("aria-label") ?? icon.textContent,
+          )];
+          cards.push({ href, hasReelBadge: labels.some((label) => badge.test(label?.trim() ?? "")) });
+        }
+        let lastHref: string | undefined;
+        for (let index = links.length - 1; index >= 0; index--) {
+          if (!links[index].getClientRects().length) continue;
+          lastHref = links[index].getAttribute("href") ?? undefined;
+          break;
+        }
+        return { cards, lastHref };
+      },
+      close: () => observer.disconnect(),
+    };
+  }, { selector: GRID_LINKS, badge: REEL_BADGE });
 }
 
 async function scrollGrid(page: Page, lastHref: string | undefined) {
-  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  await page.evaluate(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" }));
   await page.waitForFunction(
     ({ selector, previous }) => {
-      const links = Array.from(document.querySelectorAll(selector)).filter((link) => link.getClientRects().length > 0);
-      return links.at(-1)?.getAttribute("href") !== previous;
+      const links = document.querySelectorAll(selector);
+      for (let index = links.length - 1; index >= 0; index--) {
+        if (!links[index].getClientRects().length) continue;
+        return links[index].getAttribute("href") !== previous;
+      }
+      return previous !== undefined;
     },
     { selector: GRID_LINKS, previous: lastHref },
-    { polling: 250, timeout: 1_300 },
+    { polling: 100, timeout: 1_300 },
   ).catch(() => {});
 }
 
@@ -160,22 +194,29 @@ async function* scanTaggedGrid(page: Page, account: string, signal: AbortSignal)
   await page.locator(GRID_LINKS).first().waitFor({ timeout: 10_000 }).catch(() => {});
   const positions = new Map<string, number>();
 
-  for (let unchanged = 0; unchanged < 3;) {
-    signal.throwIfAborted();
-    await requireAccess(page);
-    requireTaggedTab(page, source);
-    const cards = await taggedCards(page);
-    const previous = positions.size;
-    const media = cards.flatMap(({ href, hasReelBadge }) => {
-      const post = readMediaLink(href);
-      if (!post) return [];
-      if (!positions.has(post.id)) positions.set(post.id, positions.size + 1);
-      return [{ href, hasReelBadge, post, position: positions.get(post.id)! }];
-    });
-    yield media;
-    signal.throwIfAborted();
-    unchanged = positions.size === previous ? unchanged + 1 : 0;
-    if (unchanged < 3) await scrollGrid(page, cards.at(-1)?.href);
+  const reader = await taggedGridReader(page);
+  try {
+    for (let unchanged = 0; unchanged < 3;) {
+      signal.throwIfAborted();
+      await requireAccess(page);
+      requireTaggedTab(page, source);
+      const { cards, lastHref } = await reader.evaluate((grid) => grid.read());
+      const previous = positions.size;
+      const media = cards.flatMap(({ href, hasReelBadge }) => {
+        const post = readMediaLink(href);
+        if (!post) return [];
+        const position = positions.get(post.id) ?? positions.size + 1;
+        positions.set(post.id, position);
+        return [{ href, hasReelBadge, post, position }];
+      });
+      yield media;
+      signal.throwIfAborted();
+      unchanged = positions.size === previous ? unchanged + 1 : 0;
+      if (unchanged < 3) await scrollGrid(page, lastHref);
+    }
+  } finally {
+    await reader.evaluate((grid) => grid.close()).catch(() => {});
+    await reader.dispose().catch(() => {});
   }
 
   if (!positions.size && !await page.getByText(/^(?:No (?:tagged posts|posts|photos)|Chưa có bài viết|Không có bài viết được gắn thẻ)/i).first().isVisible()) {
@@ -183,16 +224,21 @@ async function* scanTaggedGrid(page: Page, account: string, signal: AbortSignal)
   }
 }
 
-async function* discoverTaggedReels(page: Page, account: string, limit: number | null, signal: AbortSignal, selection: CrawlSelection) {
+async function* discoverTaggedReels(
+  page: Page, account: string, limit: number | null, selection: CrawlSelection, callbacks: Callbacks,
+) {
+  const { signal } = callbacks;
   const seen = new Set<string>();
   let emitted = 0;
   let resumePosition: number | undefined;
+  let taggedPosition = 0;
   for await (const cards of scanTaggedGrid(page, account, signal)) {
     if (selection.mode === "resume" && resumePosition === undefined) {
       resumePosition = cards.find(({ post }) => post.id === selection.after)?.position;
     }
     const candidates = new Map<string, MediaLink & { taggedPosition: number }>();
     for (const { post, hasReelBadge, position } of cards) {
+      taggedPosition = Math.max(taggedPosition, position);
       if (seen.has(post.id)) continue;
       const directReel = /\/reels?\/[^/]+\/$/.test(new URL(post.url).pathname);
       if (directReel || (hasReelBadge && !candidates.has(post.id))) {
@@ -211,6 +257,10 @@ async function* discoverTaggedReels(page: Page, account: string, limit: number |
       batch.push({ ...reel, reelOrder });
       emitted += 1;
       if (emitted === limit) break;
+    }
+    if (emitted === batch.length && (selection.mode === "reel" || selection.mode === "tagged") && selection.position > 1) {
+      const current = selection.mode === "reel" ? seen.size : taggedPosition;
+      if (current) callbacks.seeking?.(current, selection.position, selection.mode);
     }
     if (batch.length) yield batch;
     if (emitted === limit) return;
@@ -492,7 +542,7 @@ export async function crawlTagged(
   let discovered = 0;
   let detailPage: Page | undefined;
   try {
-    for await (const reels of discoverTaggedReels(page, account, maxReels, signal, selection)) {
+    for await (const reels of discoverTaggedReels(page, account, maxReels, selection, callbacks)) {
       signal.throwIfAborted();
       discovered += reels.length;
       callbacks.found(discovered);

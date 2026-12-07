@@ -230,6 +230,47 @@ test("date mode scans beyond older Reels and returns every match on inclusive UT
   }
 });
 
+test("a deep Reel offset reports its position and opens only the requested Reel", async () => {
+  const browser = await chromium.launch({ channel: "chrome" });
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 500 } });
+    const page = await context.newPage();
+    const visited: string[] = [];
+    await context.route("https://www.instagram.com/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      visited.push(path);
+      const body = path === "/test_brand/tagged/" ? `<main><script>
+        let end = 0;
+        const append = () => {
+          const cards = Array.from({ length: 1000 }, (_, i) => {
+            const number = end + i + 1;
+            return '<a href="/p/Photo' + number + '/" style="display:block">Ảnh</a>' +
+              '<a href="/reel/R' + number + '/" style="display:block">Reel</a>';
+          });
+          document.querySelector("main").insertAdjacentHTML("beforeend", cards.join(""));
+          end += 1000;
+        };
+        append();
+        addEventListener("scroll", () => { if (end < 3000) append(); });
+      </script></main>` : "<main><article><h1 dir='auto'>Caption</h1></article></main>";
+      return route.fulfill({ status: 200, contentType: "text/html", body });
+    });
+    const positions: number[] = [];
+    const records: InstagramRecord[] = [];
+    await crawlTagged(page, "test_brand", 1, {
+      signal: AbortSignal.timeout(20_000), discovering: () => {}, found: () => {},
+      seeking: (current) => positions.push(current),
+      record: (record) => records.push(record),
+    }, { mode: "reel", position: 3000 });
+    assert.deepEqual(visited, ["/test_brand/tagged/", "/reel/R3000/"]);
+    assert.deepEqual(records.map(({ id, reelOrder, taggedPosition }) => [id, reelOrder, taggedPosition]), [["R3000", 3000, 6000]]);
+    assert.ok(positions.some((position) => position > 0 && position < 3000));
+    assert.equal(positions.at(-1), 3000);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("a redirect from Tagged to the profile Reels tab does not supply source posts", async () => {
   const browser = await chromium.launch({ channel: "chrome" });
   try {
