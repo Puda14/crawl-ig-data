@@ -8,7 +8,8 @@ import {
   type InstagramRecord,
   type MediaLink,
 } from "./instagram-data.ts";
-import type { CrawlSelection } from "./crawl-selection.ts";
+import type { CrawlDateRange, CrawlSelection } from "./crawl-selection.ts";
+import { postingDay } from "./posting-date.ts";
 import type { TaggedLocation } from "./tagged-location.ts";
 
 const GRID_LINKS = "main a[href*='/p/'], main a[href*='/reel/'], main a[href*='/reels/'], main a[href*='/tv/']";
@@ -26,6 +27,7 @@ type Callbacks = {
   signal: AbortSignal;
   discovering: () => void;
   found: (count: number) => void;
+  dateChecked?: (known: boolean) => void;
   record: (record: InstagramRecord) => void;
 };
 
@@ -204,7 +206,7 @@ async function* discoverTaggedReels(page: Page, account: string, limit: number |
       const reelOrder = seen.size;
       const eligible = selection.mode === "resume"
         ? resumePosition !== undefined && reel.taggedPosition > resumePosition && !selection.existing.has(reel.id)
-        : (selection.mode === "tagged" ? reel.taggedPosition : reelOrder) >= selection.position;
+        : selection.mode === "date" || (selection.mode === "tagged" ? reel.taggedPosition : reelOrder) >= selection.position;
       if (!eligible) continue;
       batch.push({ ...reel, reelOrder });
       emitted += 1;
@@ -427,7 +429,9 @@ type DetailCache = {
   views: Map<string, number>;
 };
 
-async function collectReelDetails(page: Page, account: string, reels: TaggedReel[], callbacks: Callbacks, cache: DetailCache) {
+async function collectReelDetails(
+  page: Page, account: string, reels: TaggedReel[], callbacks: Callbacks, cache: DetailCache, dateRange?: CrawlDateRange,
+) {
   const { followers, views } = cache;
   const { signal } = callbacks;
 
@@ -438,8 +442,13 @@ async function collectReelDetails(page: Page, account: string, reels: TaggedReel
       row = await readPost(page, post, signal);
     } catch (error) {
       if (signal.aborted || error instanceof InstagramAccessError || page.isClosed()) throw error;
-      callbacks.record(emptyRecord(post));
-      continue;
+      row = emptyRecord(post);
+    }
+
+    if (dateRange) {
+      const day = postingDay(row.postedAt);
+      callbacks.dateChecked?.(day !== null);
+      if (!day || day < dateRange.from || day > dateRange.to) continue;
     }
 
     try {
@@ -475,13 +484,15 @@ export async function crawlTagged(
   selection: CrawlSelection = { mode: "reel", position: 1 },
 ) {
   const { signal } = callbacks;
+  const dateRange = selection.mode === "date" ? selection : undefined;
+  const maxReels = dateRange ? null : limit;
   await openTagged(page, account, signal);
   callbacks.discovering();
   const cache: DetailCache = { followers: new Map(), views: new Map() };
   let discovered = 0;
   let detailPage: Page | undefined;
   try {
-    for await (const reels of discoverTaggedReels(page, account, limit, signal, selection)) {
+    for await (const reels of discoverTaggedReels(page, account, maxReels, signal, selection)) {
       signal.throwIfAborted();
       discovered += reels.length;
       callbacks.found(discovered);
@@ -489,8 +500,8 @@ export async function crawlTagged(
         detailPage = await page.context().newPage();
         await page.bringToFront();
       }
-      await collectReelDetails(detailPage, account, reels, callbacks, cache);
-      if (discovered !== limit) callbacks.discovering();
+      await collectReelDetails(detailPage, account, reels, callbacks, cache, dateRange);
+      if (discovered !== maxReels) callbacks.discovering();
     }
   } finally {
     await detailPage?.close().catch(() => {});

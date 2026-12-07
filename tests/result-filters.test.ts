@@ -3,6 +3,7 @@ import test from "node:test";
 import type { InstagramRecord } from "../lib/instagram-data.ts";
 import { filterRecords, parseResultFilters, resultFilterParams } from "../lib/result-filters.ts";
 import { buildCsv } from "../lib/csv.ts";
+import { parseCrawlDateRange } from "../lib/crawl-selection.ts";
 
 const sample: InstagramRecord = {
   id: "AbC", kind: "reel", url: "https://www.instagram.com/creator/reel/AbC/",
@@ -10,6 +11,15 @@ const sample: InstagramRecord = {
   postedAt: "2026-12-05T17:10:00Z", taggedPosition: 7, reelOrder: 4,
   followers: 1200, likes: 5, comments: 0, shares: null, views: 80, note: null,
 };
+
+test("a crawl date range needs two real dates in order and accepts a single day", () => {
+  assert.equal(parseCrawlDateRange("2026-12-06", ""), null);
+  assert.equal(parseCrawlDateRange("2026-12-07", "2026-12-06"), null);
+  assert.equal(parseCrawlDateRange("2026-02-30", "2026-03-01"), null);
+  assert.deepEqual(parseCrawlDateRange("2026-12-06", "2026-12-06"), {
+    mode: "date", from: "2026-12-06", to: "2026-12-06",
+  });
+});
 
 test("filters use strict bounds, preserve zero, and compare inclusive calendar dates in UTC+7", () => {
   const criteria = parseResultFilters(resultFilterParams({

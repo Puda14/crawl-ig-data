@@ -1,6 +1,6 @@
 import { currentJob, startJob, stopJob } from "@/lib/crawl-job";
 import { MAX_LIMIT, isActive, normalizeAccount, type InstagramRecord } from "@/lib/instagram-data";
-import type { CrawlSelection } from "@/lib/crawl-selection";
+import { parseCrawlDateRange, type CrawlSelection } from "@/lib/crawl-selection";
 import { isLocalRequest } from "@/lib/local-request";
 
 export const runtime = "nodejs";
@@ -16,17 +16,21 @@ export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
   const account = normalizeAccount(body?.account);
   if (!account) return Response.json({ error: "Nhập tên tài khoản Instagram hợp lệ." }, { status: 400 });
-  const limit = body?.limit;
+  const start = body?.start ?? { mode: "reel", position: 1 };
+  const limit = start.mode === "date" ? null : body?.limit;
   if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT)) {
     return Response.json({ error: `Nhập số Reel từ 1 đến ${MAX_LIMIT.toLocaleString("vi-VN")}.` }, { status: 400 });
   }
-  const start = body?.start ?? { mode: "reel", position: 1 };
   let selection: CrawlSelection;
   let retained: InstagramRecord[] | undefined;
-  if (start.mode === "resume") {
+  if (start.mode === "date") {
+    const range = parseCrawlDateRange(start.from, start.to);
+    if (!range) return Response.json({ error: "Chọn ngày bắt đầu và ngày kết thúc hợp lệ." }, { status: 400 });
+    selection = range;
+  } else if (start.mode === "resume") {
     const previous = currentJob();
     const last = previous?.records.at(-1);
-    if (!previous || previous.id !== start.jobId || previous.account !== account || isActive(previous.status) || !last) {
+    if (!previous || previous.id !== start.jobId || previous.account !== account || previous.dateScan || isActive(previous.status) || !last) {
       return Response.json({ error: "Không có phiên phù hợp để tiếp tục. Hãy kiểm tra tài khoản và kết quả hiện tại." }, { status: 409 });
     }
     retained = previous.records;

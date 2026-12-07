@@ -127,6 +127,7 @@ export function startJob(account: string, limit: number | null, selection: Crawl
     account,
     limit,
     discovered: 0,
+    ...(selection.mode === "date" ? { dateScan: { checked: 0, undated: 0 } } : {}),
     retained: previous.length,
     records: [...previous],
     message: "Đang mở Chrome và kết nối tới Instagram.",
@@ -248,6 +249,7 @@ async function runLogin(login: LoginOperation, signal: AbortSignal) {
 }
 
 async function runJob(job: CrawlJob, selection: CrawlSelection, signal: AbortSignal) {
+  const dateScan = job.dateScan;
   const setStatus = (status: CrawlJob["status"], message: string) => {
     if (!signal.aborted) Object.assign(job, { status, message });
   };
@@ -261,7 +263,14 @@ async function runJob(job: CrawlJob, selection: CrawlSelection, signal: AbortSig
           : "Đang tìm Reel trong tab Được gắn thẻ."),
         found: (count) => {
           job.discovered = count;
-          setStatus("collecting", `Đang đọc chi tiết các Reel vừa tìm thấy. Tổng đã tìm: ${count}.`);
+          setStatus("collecting", dateScan
+            ? "Đang kiểm tra ngày đăng và thu thập các Reel trong khoảng ngày đã chọn."
+            : `Đang đọc chi tiết các Reel vừa tìm thấy. Tổng đã tìm: ${count}.`);
+        },
+        dateChecked: (known) => {
+          if (!dateScan) return;
+          dateScan.checked += 1;
+          if (!known) dateScan.undated += 1;
         },
         record: (record) => { job.records.push(record); },
       }, selection);
@@ -279,6 +288,8 @@ async function runJob(job: CrawlJob, selection: CrawlSelection, signal: AbortSig
       Object.assign(job, { status: "stopped", message: "Đã dừng thu thập. Bạn vẫn có thể tải kết quả hiện có." });
     } else if (errorMessage) {
       setStatus("error", errorMessage);
+    } else if (dateScan) {
+      setStatus("complete", `Đã kiểm tra ${dateScan.checked} Reel và thu thập ${job.records.length} Reel trong khoảng ngày đã chọn.`);
     } else {
       const readable = job.records.slice(job.retained ?? 0).filter(hasReelDetails).length;
       if (!job.discovered) {

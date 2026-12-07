@@ -13,7 +13,7 @@ import {
   DEFAULT_ACCOUNT, DEFAULT_LIMIT, MAX_LIMIT, TIME_ZONE, hasReelDetails, isActive, isLoginActive, normalizeAccount, taggedUrl,
   type CrawlJob, type InstagramLogin, type InstagramRecord,
 } from "@/lib/instagram-data";
-import type { CrawlOffset } from "@/lib/crawl-selection";
+import { parseCrawlDateRange, type CrawlOffset } from "@/lib/crawl-selection";
 import { filterRecords, parseResultFilters, resultFilterParams, type ResultFilterValues } from "@/lib/result-filters";
 import { taggedLocationPath } from "@/lib/tagged-location";
 
@@ -47,8 +47,10 @@ export function Dashboard() {
   const [account, setAccount] = useState(DEFAULT_ACCOUNT);
   const sourceAccount = normalizeAccount(account);
   const [limit, setLimit] = useState(String(DEFAULT_LIMIT));
-  const [startMode, setStartMode] = useState<"begin" | CrawlOffset["mode"]>("begin");
+  const [startMode, setStartMode] = useState<"begin" | "date" | CrawlOffset["mode"]>("begin");
   const [startPosition, setStartPosition] = useState("");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
   const [job, setJob] = useState<CrawlJob | null>(null);
   const [login, setLogin] = useState<InstagramLogin | null>(null);
   const [ready, setReady] = useState(false);
@@ -69,14 +71,17 @@ export function Dashboard() {
   const visible = criteria ? filterRecords(records, criteria) : [];
   if (job) params.set("jobId", job.id);
   const exportQuery = params.toString();
-  const processed = records.length - (job?.retained ?? 0);
+  const dateScan = job?.dateScan;
+  const processed = dateScan?.checked ?? records.length - (job?.retained ?? 0);
   const discovered = job?.discovered ?? 0;
   const lastRecord = records.at(-1);
-  const canResume = Boolean(lastRecord && sourceAccount && job?.account === sourceAccount);
-  const limitValue = limit === "" ? null : Number(limit);
+  const dateMode = startMode === "date";
+  const dateRange = parseCrawlDateRange(fromDate, toDate);
+  const canResume = Boolean(!dateMode && !dateScan && lastRecord && sourceAccount && job?.account === sourceAccount);
+  const limitValue = dateMode || limit === "" ? null : Number(limit);
   const validLimit = limitValue === null || (Number.isInteger(limitValue) && limitValue >= 1 && limitValue <= MAX_LIMIT);
   const position = Number(startPosition);
-  const validPosition = startMode === "begin" || (Number.isSafeInteger(position) && position >= 1);
+  const validStart = dateMode ? Boolean(dateRange) : startMode === "begin" || (Number.isSafeInteger(position) && position >= 1);
   const percent = discovered ? Math.round(processed / discovered * 100) : 0;
 
   useEffect(() => {
@@ -126,7 +131,8 @@ export function Dashboard() {
             account: sourceAccount,
             limit: limitValue,
             start: resume ? { mode: "resume", jobId: job?.id }
-              : { mode: startMode === "begin" ? "reel" : startMode, position: startMode === "begin" ? 1 : position },
+              : dateMode ? dateRange
+                : { mode: startMode === "begin" ? "reel" : startMode, position: startMode === "begin" ? 1 : position },
           }),
         } : {}),
       });
@@ -149,6 +155,7 @@ export function Dashboard() {
 
   function start(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!validStart || !validLimit) return;
     void changeOperation("crawl", "POST");
   }
 
@@ -208,12 +215,12 @@ export function Dashboard() {
               <ArrowUpRight size={16} className="shrink-0 text-primary" aria-hidden="true" />
             </a>}
             <div className="mt-4 grid gap-3 sm:grid-cols-2">
-              <div>
+              {!dateMode && <div>
                 <label htmlFor="limit" className="mb-1.5 block text-xs font-semibold">Số Reel tối đa</label>
                 <Input id="limit" type="number" min={1} max={MAX_LIMIT} step={1} placeholder="Tất cả" aria-describedby="limit-help"
                   value={limit} onChange={(event) => setLimit(event.target.value)} disabled={browserBusy || pending}
                 />
-              </div>
+              </div>}
               <div>
                 <label htmlFor="start-mode" className="mb-1.5 block text-xs font-semibold">Bắt đầu từ</label>
                 <select id="start-mode" value={startMode} disabled={browserBusy || pending}
@@ -222,9 +229,10 @@ export function Dashboard() {
                   <option value="begin">Đầu danh sách</option>
                   <option value="reel">Thứ tự Reel</option>
                   <option value="tagged">Vị trí trong Tagged</option>
+                  <option value="date">Theo khoảng ngày</option>
                 </select>
               </div>
-              {startMode !== "begin" && <div>
+              {startMode !== "begin" && !dateMode && <div>
                 <label htmlFor="start-position" className="mb-1.5 block text-xs font-semibold">
                   {startMode === "reel" ? "Thứ tự Reel bắt đầu" : "Vị trí Tagged bắt đầu"}
                 </label>
@@ -234,6 +242,18 @@ export function Dashboard() {
                   {startMode === "reel" ? "Thứ tự chỉ tính các Reel." : "Vị trí tính cả ảnh và Reel trong lưới."}
                 </p>
               </div>}
+              {dateMode && <>
+                <div className="sm:col-start-1">
+                  <label htmlFor="crawl-from-date" className="mb-1.5 block text-xs font-semibold">Từ ngày đăng</label>
+                  <Input id="crawl-from-date" type="date" required max={toDate || undefined}
+                    value={fromDate} onChange={(event) => setFromDate(event.target.value)} disabled={browserBusy || pending} />
+                </div>
+                <div>
+                  <label htmlFor="crawl-to-date" className="mb-1.5 block text-xs font-semibold">Đến ngày đăng</label>
+                  <Input id="crawl-to-date" type="date" required min={fromDate || undefined}
+                    value={toDate} onChange={(event) => setToDate(event.target.value)} disabled={browserBusy || pending} />
+                </div>
+              </>}
             </div>
             <div className="mt-4 flex flex-wrap gap-2">
               {active
@@ -242,7 +262,7 @@ export function Dashboard() {
                     <Square aria-hidden="true" /> Dừng thu thập
                   </Button>
                 : <>
-                    <Button type="submit" disabled={browserBusy || pending || !sourceAccount || !validPosition || !validLimit}>
+                    <Button type="submit" disabled={browserBusy || pending || !sourceAccount || !validStart || !validLimit}>
                       <Play aria-hidden="true" /> Bắt đầu thu thập
                     </Button>
                     {canResume && <Button type="button" variant="outline"
@@ -254,7 +274,9 @@ export function Dashboard() {
             </div>
           </form>
           <p id="limit-help" className="mt-2 text-xs text-muted-foreground">
-            Nhập từ 1 đến {numberFormat.format(MAX_LIMIT)} hoặc để trống để lấy tất cả Reel tìm được.
+            {dateMode
+              ? "Tính cả hai ngày theo UTC+7. Thu thập mọi Reel phù hợp trong tab Được gắn thẻ mà Instagram tải được."
+              : `Nhập từ 1 đến ${numberFormat.format(MAX_LIMIT)} hoặc để trống để lấy tất cả Reel tìm được.`}
           </p>
         </section>
 
@@ -275,15 +297,18 @@ export function Dashboard() {
               <p className="mt-0.5 text-sm leading-5 text-muted-foreground">
                 {pollFailed ? "Không đọc được tiến độ từ ứng dụng." : job?.message ?? "Chrome sẽ mở khi bạn bắt đầu thu thập."}
               </p>
+              {!!dateScan?.undated && <p className="mt-1 text-xs text-muted-foreground">
+                Bỏ qua {numberFormat.format(dateScan.undated)} Reel chưa xác định được ngày đăng.
+              </p>}
             </div>
           </div>
           <div className="mt-auto pt-3">
             <div className="mb-2 flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
-              <span>Đã xử lý / Đã tìm thấy</span>
+              <span>{dateScan ? "Đã kiểm tra ngày / Đã tìm thấy" : "Đã xử lý / Đã tìm thấy"}</span>
               <span className="tabular-nums">{processed} / {discovered}</span>
             </div>
             <progress className="block h-2 w-full appearance-none overflow-hidden rounded-full bg-accent [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-primary [&::-webkit-progress-bar]:bg-accent [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary"
-              value={percent} max={100} aria-label="Tiến độ thu thập"
+              value={dateScan && active ? undefined : percent} max={100} aria-label="Tiến độ thu thập"
             />
           </div>
         </section>

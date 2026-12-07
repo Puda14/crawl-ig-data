@@ -186,6 +186,50 @@ test("reports and reads Reels from the current batch before scrolling for more",
   }
 });
 
+test("date mode scans beyond older Reels and returns every match on inclusive UTC+7 days", async () => {
+  const browser = await chromium.launch({ channel: "chrome" });
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 500 } });
+    const page = await context.newPage();
+    const dates: Record<string, string> = {
+      Old: "2026-12-05T16:59:59Z",
+      First: "2026-12-05T17:00:00Z",
+      Last: "2026-12-07T16:59:59Z",
+      New: "2026-12-07T17:00:00Z",
+    };
+    const visited: string[] = [];
+    await context.route("https://www.instagram.com/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      visited.push(path);
+      const id = path.split("/")[2];
+      const body = path === "/test_brand/tagged/"
+        ? `<main><a href="/reel/Old/" style="display:block;height:1600px">Old Reel</a>
+          <script>
+            addEventListener("scroll", () => {
+              document.querySelector("main").insertAdjacentHTML("beforeend",
+                '<a href="/reel/First/">First</a><a href="/reel/New/">New</a><a href="/reel/Unknown/">Unknown</a><a href="/reel/Last/">Last</a>');
+            }, { once: true });
+          </script></main>`
+        : `<main><article><h1 dir="auto">Caption</h1>
+          ${id === "Old" ? '<header><a href="/outside_author/">outside_author</a></header>' : ""}
+          ${dates[id] ? `<time datetime="${dates[id]}">Posted</time>` : ""}</article></main>`;
+      return route.fulfill({ contentType: "text/html", body });
+    });
+    const results: string[] = [];
+    const checked: boolean[] = [];
+    await crawlTagged(page, "test_brand", 1, {
+      signal: AbortSignal.timeout(15_000), discovering: () => {}, found: () => {},
+      dateChecked: (known) => checked.push(known),
+      record: ({ id }) => results.push(id),
+    }, { mode: "date", from: "2026-12-06", to: "2026-12-07" });
+    assert.deepEqual(results, ["First", "Last"]);
+    assert.deepEqual(checked, [true, true, true, false, true]);
+    assert.ok(!visited.includes("/outside_author/"));
+  } finally {
+    await browser.close();
+  }
+});
+
 test("a redirect from Tagged to the profile Reels tab does not supply source posts", async () => {
   const browser = await chromium.launch({ channel: "chrome" });
   try {

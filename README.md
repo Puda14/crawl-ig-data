@@ -24,6 +24,7 @@ pnpm dev
 - File Excel có cột link bài và link hồ sơ, các ô số có thể sắp xếp và lọc. Bạn có thể tải kết quả đã thu thập trong lúc chạy hoặc sau khi dừng.
 - Ứng dụng cập nhật số Reel tìm thấy và đưa các bản ghi đã đọc vào bảng sau mỗi nhóm. Bạn có thể dừng giữa chừng để tải phần kết quả đã xử lý.
 - **Bắt đầu từ** hỗ trợ thứ tự Reel và vị trí trong Tagged. Thứ tự Reel chỉ đếm Reel, còn vị trí Tagged đếm cả ảnh. Chọn **Tiếp tục** để thêm kết quả sau Reel cuối của phiên hiện tại và giữ dữ liệu đã có. Số Reel tối đa áp dụng cho phần thu thập mới.
+- Chọn **Bắt đầu từ → Theo khoảng ngày** để thu thập mọi Reel có ngày đăng phù hợp trong tab Tagged. Hai đầu mút đều được tính theo UTC+7. Ứng dụng kiểm tra hết lưới Instagram tải được vì thứ tự các Reel có thể khác thứ tự ngày đăng. Các Reel chưa xác định được ngày đăng được đếm riêng và bỏ qua.
 - Bấm số ở cột **Vị trí trong Tagged** trong bảng hoặc Excel để mở lại lưới Tagged. Công cụ tải các hàng cần thiết, tìm theo mã Reel và đánh dấu Reel bằng viền tím. Số lưu là thứ tự của ô trong lưới lúc quét, tính cả ảnh. Liên kết Excel cần ứng dụng chạy trên cùng địa chỉ và cổng lúc xuất file.
 - Ứng dụng chạy trên localhost. Phiên đăng nhập được lưu trong hồ sơ Chrome riêng `.instagram-session/` trên máy. Kết quả nằm trong bộ nhớ ứng dụng cho đến khi chạy phiên mới hoặc khởi động lại máy chủ. Tải Excel để lưu kết quả lâu dài.
 

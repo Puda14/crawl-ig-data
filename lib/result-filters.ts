@@ -1,4 +1,5 @@
-import { TIME_ZONE, type InstagramRecord } from "./instagram-data.ts";
+import type { InstagramRecord } from "./instagram-data.ts";
+import { isPostingDay, postingDay } from "./posting-date.ts";
 
 export const filterMetrics = [
   ["likes", "Lượt tim"],
@@ -17,10 +18,6 @@ type Criteria = {
   bounds: Array<{ metric: Metric; gt: number | null; lt: number | null }>;
 };
 
-const localDay = new Intl.DateTimeFormat("sv-SE", {
-  timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit",
-});
-
 export function resultFilterParams(values: ResultFilterValues) {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(values)) {
@@ -35,17 +32,11 @@ function bound(value: string | null) {
   return /^\d+$/.test(value.trim()) && Number.isSafeInteger(number) ? number : Number.NaN;
 }
 
-function validDay(value: string) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
-}
-
 export function parseResultFilters(params: URLSearchParams): Criteria | null {
   const query = params.get("q")?.trim().toLocaleLowerCase("vi") ?? "";
   const dateFrom = params.get("dateFrom") ?? "";
   const dateTo = params.get("dateTo") ?? "";
-  if ((dateFrom && !validDay(dateFrom)) || (dateTo && !validDay(dateTo)) ||
+  if ((dateFrom && !isPostingDay(dateFrom)) || (dateTo && !isPostingDay(dateTo)) ||
     (dateFrom && dateTo && dateFrom > dateTo)) return null;
 
   const bounds = [];
@@ -69,10 +60,8 @@ export function filterRecords(records: InstagramRecord[], { query, dateFrom, dat
     }
 
     if (dateFrom || dateTo) {
-      const date = record.postedAt ? new Date(record.postedAt) : null;
-      if (!date || !Number.isFinite(date.getTime())) return false;
-      const day = record.postedAt?.length === 10 ? record.postedAt : localDay.format(date);
-      if ((dateFrom && day < dateFrom) || (dateTo && day > dateTo)) return false;
+      const day = postingDay(record.postedAt);
+      if (!day || (dateFrom && day < dateFrom) || (dateTo && day > dateTo)) return false;
     }
     return true;
   });
