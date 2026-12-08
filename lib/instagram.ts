@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { Page } from "playwright";
+import type { Page, Response } from "playwright";
 import {
   INSTAGRAM,
   taggedUrl,
@@ -11,6 +11,7 @@ import {
 import type { CrawlDateRange, CrawlOffset, CrawlSelection } from "./crawl-selection.ts";
 import { postingDay } from "./posting-date.ts";
 import type { TaggedLocation } from "./tagged-location.ts";
+import type { TaggedCheckpoint } from "./tagged-checkpoint.ts";
 
 const GRID_LINKS = "main a[href*='/p/'], main a[href*='/reel/'], main a[href*='/reels/'], main a[href*='/tv/']";
 const REEL_BADGE = /^(?:clip|reels?|video reel|thước phim)$/i;
@@ -22,13 +23,15 @@ const RESERVED = new Set(["accounts", "about", "direct", "explore", "legal", "p"
 const CAPTION_MORE = /^(?:…?\s*more|see more|xem thêm)$/i;
 const VIEW_LABELS = "views?|plays?|lượt xem|lượt phát";
 const VIEW_ICON = /^(?:view count icon|play count icon|lượt xem|lượt phát)$/i;
+const TAGGED_LOAD_WAITS = [1_300, 2_600, 5_200];
 
 type Callbacks = {
   signal: AbortSignal;
   discovering: () => void;
   found: (count: number) => void;
-  seeking?: (current: number, target: number, mode: CrawlOffset["mode"]) => void;
-  dateChecked?: (known: boolean) => void;
+  seeking?: (current: number, target: number, mode: CrawlOffset["mode"], totals: { reels: number; tagged: number }) => void;
+  dateChecked?: (known: boolean, id: string) => void;
+  checkpoint?: (point: TaggedCheckpoint) => void | Promise<void>;
   record: (record: InstagramRecord) => void;
 };
 
@@ -170,33 +173,52 @@ async function taggedGridReader(page: Page) {
   }, { selector: GRID_LINKS, badge: REEL_BADGE });
 }
 
-async function scrollGrid(page: Page, lastHref: string | undefined) {
+async function scrollGrid(page: Page, lastHref: string | undefined, timeout: number, signal: AbortSignal) {
+  signal.throwIfAborted();
   await page.evaluate(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" }));
-  await page.waitForFunction(
-    ({ selector, previous }) => {
+  const until = Date.now() + timeout;
+  do {
+    const changed = await page.evaluate(({ selector, previous }) => {
       const links = document.querySelectorAll(selector);
       for (let index = links.length - 1; index >= 0; index--) {
         if (!links[index].getClientRects().length) continue;
         return links[index].getAttribute("href") !== previous;
       }
       return previous !== undefined;
-    },
-    { selector: GRID_LINKS, previous: lastHref },
-    { polling: 100, timeout: 1_300 },
-  ).catch(() => {});
+    }, { selector: GRID_LINKS, previous: lastHref });
+    if (changed) return;
+    await delay(100, undefined, { signal });
+  } while (Date.now() < until);
 }
 
 type TaggedReel = MediaLink & { taggedPosition: number; reelOrder: number };
+export type TaggedScan = {
+  positions: Map<string, number>;
+  reels: Map<string, TaggedReel>;
+  documentTime?: number;
+  deepest?: TaggedCheckpoint;
+};
 
-async function* scanTaggedGrid(page: Page, account: string, signal: AbortSignal) {
+export async function isTaggedScanOpen(page: Page, account: string, scan: TaggedScan) {
+  if (scan.documentTime === undefined || page.isClosed() || !matchesPage(new URL(page.url()), new URL(taggedUrl(account)))) return false;
+  return await page.evaluate(() => performance.timeOrigin).catch(() => undefined) === scan.documentTime;
+}
+
+async function* scanTaggedGrid(page: Page, account: string, signal: AbortSignal, positions = new Map<string, number>()) {
   const source = new URL(taggedUrl(account));
   await dismissConsent(page);
   await page.locator(GRID_LINKS).first().waitFor({ timeout: 10_000 }).catch(() => {});
-  const positions = new Map<string, number>();
-
+  const loader = page.locator("main [role='progressbar']").first();
+  const loadError = page.getByText(/^(?:Failed to Load|Không tải được|Không thể tải)\.?$/i).filter({ visible: true }).first();
+  let rateLimited = false;
+  const observeResponse = (response: Response) => {
+    if (response.status() === 429 && response.url().startsWith(`${source.origin}/`) &&
+      ["fetch", "xhr"].includes(response.request().resourceType())) rateLimited = true;
+  };
   const reader = await taggedGridReader(page);
+  page.on("response", observeResponse);
   try {
-    for (let unchanged = 0; unchanged < 3;) {
+    for (let unchanged = 0; unchanged < TAGGED_LOAD_WAITS.length;) {
       signal.throwIfAborted();
       await requireAccess(page);
       requireTaggedTab(page, source);
@@ -209,63 +231,93 @@ async function* scanTaggedGrid(page: Page, account: string, signal: AbortSignal)
         positions.set(post.id, position);
         return [{ href, hasReelBadge, post, position }];
       });
+      if (positions.size > previous) rateLimited = false;
       yield media;
       signal.throwIfAborted();
       unchanged = positions.size === previous ? unchanged + 1 : 0;
-      if (unchanged < 3) await scrollGrid(page, lastHref);
+      if (unchanged && rateLimited) {
+        throw new InstagramAccessError("Instagram đang giới hạn tải thêm bài (HTTP 429). Hãy giữ tab Tagged mở và thử lại sau.");
+      }
+      if (unchanged && await loadError.isVisible()) {
+        throw new InstagramAccessError("Instagram báo Failed to Load khi tải thêm bài Tagged. Hãy giữ tab mở và bấm Retry trên Instagram trước khi tiếp tục.");
+      }
+      if (unchanged < TAGGED_LOAD_WAITS.length) {
+        const lastWait = unchanged === TAGGED_LOAD_WAITS.length - 1;
+        const timeout = lastWait && await loader.isVisible() ? 20_000 : TAGGED_LOAD_WAITS[unchanged];
+        await scrollGrid(page, lastHref, timeout, signal);
+      }
     }
   } finally {
+    page.off("response", observeResponse);
     await reader.evaluate((grid) => grid.close()).catch(() => {});
     await reader.dispose().catch(() => {});
   }
 
+  if (await loader.isVisible()) {
+    throw new InstagramAccessError("Instagram vẫn báo đang tải và chưa trả thêm bài Tagged.");
+  }
   if (!positions.size && !await page.getByText(/^(?:No (?:tagged posts|posts|photos)|Chưa có bài viết|Không có bài viết được gắn thẻ)/i).first().isVisible()) {
     throw new InstagramAccessError("Không tìm thấy lưới bài Tagged. Hãy kiểm tra trang trong Instagram rồi thử lại.");
   }
 }
 
 async function* discoverTaggedReels(
-  page: Page, account: string, limit: number | null, selection: CrawlSelection, callbacks: Callbacks,
+  page: Page, account: string, limit: number | null, selection: CrawlSelection, callbacks: Callbacks, scan: TaggedScan,
 ) {
   const { signal } = callbacks;
-  const seen = new Set<string>();
   let emitted = 0;
-  let resumePosition: number | undefined;
-  let taggedPosition = 0;
-  for await (const cards of scanTaggedGrid(page, account, signal)) {
-    if (selection.mode === "resume" && resumePosition === undefined) {
-      resumePosition = cards.find(({ post }) => post.id === selection.after)?.position;
+  const resumePosition = () => selection.mode === "resume" ? scan.positions.get(selection.after) : undefined;
+  function select(reels: Iterable<TaggedReel>) {
+    if (!emitted && (selection.mode === "reel" || selection.mode === "tagged") && selection.position > 1 && scan.positions.size) {
+      const current = selection.mode === "reel" ? scan.reels.size : scan.positions.size;
+      callbacks.seeking?.(current, selection.position, selection.mode, { reels: scan.reels.size, tagged: scan.positions.size });
     }
+    const after = resumePosition();
+    const batch: TaggedReel[] = [];
+    for (const reel of reels) {
+      const eligible = selection.mode === "resume"
+        ? after !== undefined && reel.taggedPosition > after && !selection.existing.has(reel.id)
+        : selection.mode === "date" ? !selection.checked?.has(reel.id)
+          : (selection.mode === "tagged" ? reel.taggedPosition : reel.reelOrder) >= selection.position;
+      if (!eligible) continue;
+      batch.push(reel);
+      emitted++;
+      if (emitted === limit) break;
+    }
+    return batch;
+  }
+
+  const known = select(scan.reels.values());
+  if (known.length) yield known;
+  if (emitted === limit) return;
+
+  for await (const cards of scanTaggedGrid(page, account, signal, scan.positions)) {
     const candidates = new Map<string, MediaLink & { taggedPosition: number }>();
     for (const { post, hasReelBadge, position } of cards) {
-      taggedPosition = Math.max(taggedPosition, position);
-      if (seen.has(post.id)) continue;
+      if (scan.reels.has(post.id)) continue;
       const directReel = /\/reels?\/[^/]+\/$/.test(new URL(post.url).pathname);
       if (directReel || (hasReelBadge && !candidates.has(post.id))) {
         candidates.set(post.id, { ...post, kind: "reel", taggedPosition: position });
       }
     }
 
-    const batch: TaggedReel[] = [];
+    const added: TaggedReel[] = [];
+    const previous = scan.deepest;
     for (const reel of candidates.values()) {
-      seen.add(reel.id);
-      const reelOrder = seen.size;
-      const eligible = selection.mode === "resume"
-        ? resumePosition !== undefined && reel.taggedPosition > resumePosition && !selection.existing.has(reel.id)
-        : selection.mode === "date" || (selection.mode === "tagged" ? reel.taggedPosition : reelOrder) >= selection.position;
-      if (!eligible) continue;
-      batch.push({ ...reel, reelOrder });
-      emitted += 1;
-      if (emitted === limit) break;
+      const item = { ...reel, reelOrder: scan.reels.size + 1 };
+      scan.reels.set(item.id, item);
+      added.push(item);
+      if (!scan.deepest || item.taggedPosition > scan.deepest.taggedPosition) {
+        scan.deepest = { account, reel: item.id, url: item.url, reelOrder: item.reelOrder,
+          taggedPosition: item.taggedPosition, savedAt: new Date().toISOString() };
+      }
     }
-    if (emitted === batch.length && (selection.mode === "reel" || selection.mode === "tagged") && selection.position > 1) {
-      const current = selection.mode === "reel" ? seen.size : taggedPosition;
-      if (current) callbacks.seeking?.(current, selection.position, selection.mode);
-    }
+    if (scan.deepest && scan.deepest !== previous) await callbacks.checkpoint?.(scan.deepest);
+    const batch = select(added);
     if (batch.length) yield batch;
     if (emitted === limit) return;
   }
-  if (selection.mode === "resume" && resumePosition === undefined) {
+  if (selection.mode === "resume" && resumePosition() === undefined) {
     throw new InstagramAccessError("Không còn thấy Reel cuối trong Tagged. Hãy chọn vị trí hoặc thứ tự để bắt đầu.");
   }
 }
@@ -462,7 +514,7 @@ async function readAuthorReelViews(page: Page, profileUrl: string, id: string, v
     }
     if (seen.has(id)) return;
     unchanged = seen.size === previous ? unchanged + 1 : 0;
-    if (unchanged < 3) await scrollGrid(page, cards.at(-1)?.href);
+    if (unchanged < 3) await scrollGrid(page, cards.at(-1)?.href, 1_300, signal);
   }
 }
 
@@ -497,8 +549,10 @@ async function collectReelDetails(
 
     if (dateRange) {
       const day = postingDay(row.postedAt);
-      callbacks.dateChecked?.(day !== null);
-      if (!day || day < dateRange.from || day > dateRange.to) continue;
+      if (!day || day < dateRange.from || day > dateRange.to) {
+        callbacks.dateChecked?.(day !== null, row.id);
+        continue;
+      }
     }
 
     try {
@@ -526,34 +580,51 @@ async function collectReelDetails(
       row.note = "Không thể đọc đủ dữ liệu từ trang người đăng.";
     }
     callbacks.record(row);
+    if (dateRange) callbacks.dateChecked?.(true, row.id);
   }
 }
 
 export async function crawlTagged(
   page: Page, account: string, limit: number | null, callbacks: Callbacks,
   selection: CrawlSelection = { mode: "reel", position: 1 },
+  scan: TaggedScan = { positions: new Map(), reels: new Map() },
 ) {
   const { signal } = callbacks;
   const dateRange = selection.mode === "date" ? selection : undefined;
   const maxReels = dateRange ? null : limit;
-  await openTagged(page, account, signal);
+  const startsFresh = selection.mode === "date" ? selection.checked === undefined
+    : selection.mode !== "resume" && selection.position === 1;
+  if (startsFresh || !await isTaggedScanOpen(page, account, scan)) {
+    scan.positions.clear();
+    scan.reels.clear();
+    scan.deepest = undefined;
+    scan.documentTime = undefined;
+    await openTagged(page, account, signal);
+    scan.documentTime = await page.evaluate(() => performance.timeOrigin);
+  } else {
+    await requireAccess(page);
+  }
   callbacks.discovering();
   const cache: DetailCache = { followers: new Map(), views: new Map() };
   let discovered = 0;
   let detailPage: Page | undefined;
+  const closeDetails = () => { void detailPage?.close().catch(() => {}); };
+  signal.addEventListener("abort", closeDetails, { once: true });
   try {
-    for await (const reels of discoverTaggedReels(page, account, maxReels, selection, callbacks)) {
+    for await (const reels of discoverTaggedReels(page, account, maxReels, selection, callbacks, scan)) {
       signal.throwIfAborted();
       discovered += reels.length;
       callbacks.found(discovered);
       if (!detailPage) {
         detailPage = await page.context().newPage();
+        signal.throwIfAborted();
         await page.bringToFront();
       }
       await collectReelDetails(detailPage, account, reels, callbacks, cache, dateRange);
       if (discovered !== maxReels) callbacks.discovering();
     }
   } finally {
+    signal.removeEventListener("abort", closeDetails);
     await detailPage?.close().catch(() => {});
   }
 }

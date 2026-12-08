@@ -1,4 +1,4 @@
-import { currentJob, startJob, stopJob } from "@/lib/crawl-job";
+import { currentJob, resumeDateJob, startJob, stopJob } from "@/lib/crawl-job";
 import { MAX_LIMIT, isActive, normalizeAccount, type InstagramRecord } from "@/lib/instagram-data";
 import { parseCrawlDateRange, type CrawlSelection } from "@/lib/crawl-selection";
 import { isLocalRequest } from "@/lib/local-request";
@@ -17,6 +17,12 @@ export async function POST(request: Request) {
   const account = normalizeAccount(body?.account);
   if (!account) return Response.json({ error: "Nhập tên tài khoản Instagram hợp lệ." }, { status: 400 });
   const start = body?.start ?? { mode: "reel", position: 1 };
+  if (start.mode === "resume-date") {
+    const job = resumeDateJob(account, start.jobId);
+    return job
+      ? Response.json(job, { status: 202 })
+      : Response.json({ error: "Không thể tiếp tục lượt quét theo ngày này. Hãy kiểm tra phiên hiện tại và trạng thái Chrome." }, { status: 409 });
+  }
   const limit = start.mode === "date" ? null : body?.limit;
   if (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIMIT)) {
     return Response.json({ error: `Nhập số Reel từ 1 đến ${MAX_LIMIT.toLocaleString("vi-VN")}.` }, { status: 400 });

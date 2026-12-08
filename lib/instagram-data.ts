@@ -50,7 +50,7 @@ export type CrawlJob = {
   account: string;
   limit: number | null;
   discovered: number;
-  dateScan?: { checked: number; undated: number };
+  dateScan?: { from: string; to: string; checked: number; undated: number };
   retained?: number;
   records: InstagramRecord[];
   message: string;

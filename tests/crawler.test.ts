@@ -186,6 +186,55 @@ test("reports and reads Reels from the current batch before scrolling for more",
   }
 });
 
+test("continues from a loaded Tagged grid and saves the deepest Reel even beyond the result limit", async () => {
+  const browser = await chromium.launch({ channel: "chrome" });
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 500 } });
+    const page = await context.newPage();
+    let taggedLoads = 0;
+    const visited: string[] = [];
+    await page.context().route("https://www.instagram.com/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/test_brand/tagged/") {
+        taggedLoads++;
+        return route.fulfill({ contentType: "text/html", body: `<main>
+          <a href="/reel/R1/" style="display:block;height:1600px">First Reel</a>
+          <script>
+            let load = 1;
+            addEventListener("scroll", () => {
+              if (load > 2 || scrollY + innerHeight < document.documentElement.scrollHeight - 1) return;
+              const links = load++ === 1 ? ['/p/Photo/', '/reel/R2/', '/reel/R3/'] : ['/reel/R4/'];
+              for (const href of links) document.querySelector('main').insertAdjacentHTML('beforeend',
+                '<a href="' + href + '" style="display:block;height:900px">New card</a>');
+            });
+          </script></main>` });
+      }
+      visited.push(path);
+      return route.fulfill({ contentType: "text/html", body: '<main><article><h1 dir="auto">Caption</h1></article></main>' });
+    });
+    const session = { positions: new Map(), reels: new Map() };
+    const records: string[] = [];
+    const checkpoints: [string, number, number][] = [];
+    const callbacks = {
+      signal: AbortSignal.timeout(20_000), discovering: () => {}, found: () => {},
+      record: ({ id }: InstagramRecord) => { records.push(id); },
+      checkpoint: ({ reel, reelOrder, taggedPosition }: { reel: string; reelOrder: number; taggedPosition: number }) => {
+        checkpoints.push([reel, reelOrder, taggedPosition]);
+      },
+    };
+    await crawlTagged(page, "test_brand", 2, callbacks, { mode: "reel", position: 1 }, session);
+    assert.deepEqual(records, ["R1", "R2"]);
+    assert.deepEqual(checkpoints, [["R1", 1, 1], ["R3", 3, 4]]);
+    await crawlTagged(page, "test_brand", 1, callbacks, { mode: "reel", position: 4 }, session);
+    assert.equal(taggedLoads, 1);
+    assert.deepEqual(checkpoints.at(-1), ["R4", 4, 5]);
+    assert.deepEqual(visited, ["/reel/R1/", "/reel/R2/", "/reel/R4/"]);
+    assert.deepEqual(records, ["R1", "R2", "R4"]);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("date mode scans beyond older Reels and returns every match on inclusive UTC+7 days", async () => {
   const browser = await chromium.launch({ channel: "chrome" });
   try {
@@ -230,7 +279,50 @@ test("date mode scans beyond older Reels and returns every match on inclusive UT
   }
 });
 
-test("a deep Reel offset reports its position and opens only the requested Reel", async () => {
+test("a date scan reports Failed to Load and continues in the same tab after Retry", async () => {
+  const browser = await chromium.launch({ channel: "chrome" });
+  try {
+    const context = await browser.newContext({ viewport: { width: 900, height: 500 } });
+    const page = await context.newPage();
+    const visited: string[] = [];
+    await context.route("https://www.instagram.com/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      visited.push(path);
+      const body = path === "/test_brand/tagged/" ? `<main>
+        <a href="/reel/First/" style="display:block;height:1500px">First Reel</a>
+        <script>
+          addEventListener('scroll', () => {
+            document.body.insertAdjacentHTML('beforeend', '<div role="alert"><span>Failed to Load.</span> <button>Retry</button></div>');
+            document.querySelector('button').onclick = () => {
+              document.querySelector('[role="alert"]').remove();
+              document.querySelector('main').insertAdjacentHTML('beforeend', '<a href="/reel/Second/">Second Reel</a>');
+            };
+          }, { once: true });
+        </script>
+      </main>` : `<main><article><h1 dir="auto">Caption</h1><time datetime="2026-12-07T15:30:00Z">Posted</time></article></main>`;
+      return route.fulfill({ contentType: "text/html", body });
+    });
+    const scan = { positions: new Map(), reels: new Map() };
+    const records: string[] = [];
+    const checked = new Set<string>();
+    const callbacks = {
+      signal: AbortSignal.timeout(30_000), discovering: () => {}, found: () => {},
+      dateChecked: (_known: boolean, id: string) => { checked.add(id); },
+      record: ({ id }: InstagramRecord) => { records.push(id); },
+    };
+    const range = { mode: "date", from: "2026-12-06", to: "2026-12-07" } as const;
+    await assert.rejects(crawlTagged(page, "test_brand", null, callbacks, range, scan), /Failed to Load/);
+    assert.deepEqual(records, ["First"]);
+    await page.getByRole("button", { name: "Retry" }).click();
+    await crawlTagged(page, "test_brand", null, callbacks, { ...range, checked }, scan);
+    assert.deepEqual(records, ["First", "Second"]);
+    assert.deepEqual(visited, ["/test_brand/tagged/", "/reel/First/", "/reel/Second/"]);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("a deep Reel offset waits for a slow Tagged page and opens only the requested Reel", async () => {
   const browser = await chromium.launch({ channel: "chrome" });
   try {
     const context = await browser.newContext({ viewport: { width: 900, height: 500 } });
@@ -251,7 +343,18 @@ test("a deep Reel offset reports its position and opens only the requested Reel"
           end += 1000;
         };
         append();
-        addEventListener("scroll", () => { if (end < 3000) append(); });
+        let loading = false;
+        addEventListener("scroll", () => {
+          if (end < 4000) append();
+          else if (end === 4000 && !loading) {
+            loading = true;
+            const spinner = document.createElement("div");
+            spinner.setAttribute("role", "progressbar");
+            spinner.textContent = "Loading";
+            document.querySelector("main").append(spinner);
+            setTimeout(() => { spinner.remove(); append(); }, 5400);
+          }
+        });
       </script></main>` : "<main><article><h1 dir='auto'>Caption</h1></article></main>";
       return route.fulfill({ status: 200, contentType: "text/html", body });
     });
@@ -261,11 +364,11 @@ test("a deep Reel offset reports its position and opens only the requested Reel"
       signal: AbortSignal.timeout(20_000), discovering: () => {}, found: () => {},
       seeking: (current) => positions.push(current),
       record: (record) => records.push(record),
-    }, { mode: "reel", position: 3000 });
-    assert.deepEqual(visited, ["/test_brand/tagged/", "/reel/R3000/"]);
-    assert.deepEqual(records.map(({ id, reelOrder, taggedPosition }) => [id, reelOrder, taggedPosition]), [["R3000", 3000, 6000]]);
-    assert.ok(positions.some((position) => position > 0 && position < 3000));
-    assert.equal(positions.at(-1), 3000);
+    }, { mode: "reel", position: 4300 });
+    assert.deepEqual(visited, ["/test_brand/tagged/", "/reel/R4300/"]);
+    assert.deepEqual(records.map(({ id, reelOrder, taggedPosition }) => [id, reelOrder, taggedPosition]), [["R4300", 4300, 8600]]);
+    assert.ok(positions.includes(4000));
+    assert.equal(positions.at(-1), 5000);
   } finally {
     await browser.close();
   }

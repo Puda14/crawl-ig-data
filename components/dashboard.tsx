@@ -8,6 +8,7 @@ import { type FormEvent, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ResultFilterControls } from "@/components/result-filter-controls";
+import { TaggedCheckpoints } from "@/components/tagged-checkpoints";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import {
   DEFAULT_ACCOUNT, DEFAULT_LIMIT, MAX_LIMIT, TIME_ZONE, hasReelDetails, isActive, isLoginActive, normalizeAccount, taggedUrl,
@@ -44,6 +45,7 @@ function Metric({ value }: { value: number | null }) {
 }
 
 export function Dashboard() {
+  const [view, setView] = useState<"crawl" | "checkpoints">("crawl");
   const [account, setAccount] = useState(DEFAULT_ACCOUNT);
   const sourceAccount = normalizeAccount(account);
   const [limit, setLimit] = useState(String(DEFAULT_LIMIT));
@@ -78,6 +80,8 @@ export function Dashboard() {
   const dateMode = startMode === "date";
   const dateRange = parseCrawlDateRange(fromDate, toDate);
   const canResume = Boolean(!dateMode && !dateScan && lastRecord && sourceAccount && job?.account === sourceAccount);
+  const canResumeDate = dateMode && dateRange && dateScan && dateRange.from === dateScan.from && dateRange.to === dateScan.to &&
+    job.account === sourceAccount && (job.status === "error" || job.status === "stopped");
   const limitValue = dateMode || limit === "" ? null : Number(limit);
   const validLimit = limitValue === null || (Number.isInteger(limitValue) && limitValue >= 1 && limitValue <= MAX_LIMIT);
   const position = Number(startPosition);
@@ -130,7 +134,7 @@ export function Dashboard() {
           body: JSON.stringify({
             account: sourceAccount,
             limit: limitValue,
-            start: resume ? { mode: "resume", jobId: job?.id }
+            start: resume ? { mode: dateMode ? "resume-date" : "resume", jobId: job?.id }
               : dateMode ? dateRange
                 : { mode: startMode === "begin" ? "reel" : startMode, position: startMode === "begin" ? 1 : position },
           }),
@@ -168,8 +172,24 @@ export function Dashboard() {
     dialog.current?.showModal();
   }
 
+  function selectCheckpoint(checkpointAccount: string, order: number) {
+    setAccount(checkpointAccount);
+    setStartMode("reel");
+    setStartPosition(String(order));
+    setView("crawl");
+  }
+
   return (
     <div className="mt-7 space-y-5 sm:mt-8">
+      <nav aria-label="Mục làm việc" className="flex flex-wrap gap-2">
+        <Button variant={view === "crawl" ? "default" : "outline"} aria-pressed={view === "crawl"} onClick={() => setView("crawl")}>
+          Thu thập
+        </Button>
+        <Button variant={view === "checkpoints" ? "default" : "outline"} aria-pressed={view === "checkpoints"} onClick={() => setView("checkpoints")}>
+          Điểm quét đã lưu
+        </Button>
+      </nav>
+      {view === "checkpoints" ? <TaggedCheckpoints busy={browserBusy || pending} onContinue={selectCheckpoint} /> : <>
       <section className="panel flex flex-wrap items-center justify-between gap-3 p-5 sm:px-6" aria-labelledby="login-title">
         <div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -270,6 +290,10 @@ export function Dashboard() {
                       onClick={() => void changeOperation("crawl", "POST", true)}>
                       {lastRecord?.reelOrder ? `Tiếp tục sau Reel #${numberFormat.format(lastRecord.reelOrder)}` : "Tiếp tục sau Reel cuối"}
                     </Button>}
+                    {canResumeDate && <Button type="button" variant="outline" disabled={browserBusy || pending}
+                      onClick={() => void changeOperation("crawl", "POST", true)}>
+                      Tiếp tục quét theo ngày
+                    </Button>}
                   </>}
             </div>
           </form>
@@ -307,9 +331,9 @@ export function Dashboard() {
               <span>{dateScan ? "Đã kiểm tra ngày / Đã tìm thấy" : "Đã xử lý / Đã tìm thấy"}</span>
               <span className="tabular-nums">{processed} / {discovered}</span>
             </div>
-            <progress className="block h-2 w-full appearance-none overflow-hidden rounded-full bg-accent [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-primary [&::-webkit-progress-bar]:bg-accent [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary"
+            {(!dateScan || active || job.status === "complete") && <progress className="block h-2 w-full appearance-none overflow-hidden rounded-full bg-accent [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-primary [&::-webkit-progress-bar]:bg-accent [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary"
               value={dateScan && active ? undefined : percent} max={100} aria-label="Tiến độ thu thập"
-            />
+            />}
           </div>
         </section>
       </div>
@@ -452,6 +476,7 @@ export function Dashboard() {
           </a>
         </>}
       </dialog>
+      </>}
     </div>
   );
 }
